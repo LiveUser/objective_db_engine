@@ -13,16 +13,15 @@
 //! `id` is the object to change (omit it for the entry object; `delete` requires it).
 
 use easy_bson::*;
-use graphql_parser::query as q;
-use graphql_parser::schema as s;
 use objective_db::*;
+use oxc_graphql_parser::{Allocator, Parser, ast};
 use std::collections::{HashMap, HashSet};
 
 const ROOT: &str = "Query";
 const MAX_DEPTH: usize = 32;
 
 type Result<T> = std::result::Result<T, GraphQLError>;
-type SelectionSet<'a> = q::SelectionSet<'a, String>;
+type SelectionSet<'a> = ast::SelectionSet<'a>;
 
 #[derive(Debug, Clone)]
 pub struct GraphQLError {
@@ -47,6 +46,37 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
     Err(GraphQLError { message: message.into() })
 }
 
+/// Parses a document. The parser recovers from errors, so they must be checked.
+fn parse<'a>(allocator: &'a Allocator, source: &'a str, what: &str) -> Result<ast::Document<'a>> {
+    let parsed = Parser::new(allocator, source).recursion_limit(64).parse();
+    if let Some(e) = parsed.errors().next() {
+        return err(format!("invalid {what} at byte {}: {}", e.index(), e.message()));
+    }
+    Ok(parsed.into_root())
+}
+
+fn arguments<'q, 'a>(args: &'q Option<ast::Arguments<'a>>) -> &'q [ast::Argument<'a>] {
+    args.as_ref().map_or(&[], |a| &a.items)
+}
+
+/// Removes the common indentation of a """block string""", as the GraphQL spec requires.
+fn block_string(raw: &str) -> String {
+    let text = raw.replace("\\\"\"\"", "\"\"\"").replace("\r\n", "\n").replace('\r', "\n");
+    let blank = |l: &str| l.trim_start_matches([' ', '\t']).is_empty();
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let common = text.split('\n').skip(1).filter(|l| !blank(l)).map(indent).min().unwrap_or(0);
+    let mut lines: Vec<&str> = text
+        .split('\n')
+        .enumerate()
+        .map(|(i, l)| if i == 0 { l } else { l.get(common..).unwrap_or("") })
+        .collect();
+    while lines.last().is_some_and(|l| blank(l)) {
+        lines.pop();
+    }
+    let start = lines.iter().position(|l| !blank(l)).unwrap_or(lines.len());
+    lines[start..].join("\n")
+}
+
 // ---------------------------------------------------------------- schema
 
 #[derive(Debug, Clone)]
@@ -64,22 +94,26 @@ struct Schema {
     enums: HashMap<String, Vec<String>>,
 }
 
-fn field_def(name: &str, ty: &s::Type<'_, String>) -> Result<FieldDef> {
+fn field_def(name: &str, ty: Option<&ast::Type<'_>>) -> Result<FieldDef> {
+    use ast::Type as T;
+    let Some(ty) = ty else {
+        return err(format!("field '{name}' has no type"));
+    };
     let (required, ty) = match ty {
-        s::Type::NonNullType(inner) => (true, inner.as_ref()),
+        T::NonNull(inner) => (true, &inner.ty),
         other => (false, other),
     };
     let (list, item_required, ty) = match ty {
-        s::Type::ListType(inner) => match inner.as_ref() {
-            s::Type::NonNullType(item) => (true, true, item.as_ref()),
+        T::List(inner) => match &inner.ty {
+            T::NonNull(item) => (true, true, &item.ty),
             item => (true, false, item),
         },
         other => (false, false, other),
     };
     match ty {
-        s::Type::NamedType(base) => Ok(FieldDef {
+        T::Named(named) => Ok(FieldDef {
             name: name.to_string(),
-            base: base.clone(),
+            base: named.name.as_str().to_string(),
             list,
             required,
             item_required,
@@ -90,21 +124,23 @@ fn field_def(name: &str, ty: &s::Type<'_, String>) -> Result<FieldDef> {
 
 impl Schema {
     fn parse(source: &str) -> Result<Schema> {
-        let document = s::parse_schema::<String>(source)
-            .map_err(|e| GraphQLError { message: format!("invalid schema: {e}") })?;
+        let allocator = Allocator::default();
+        let document = parse(&allocator, source, "schema")?;
         let mut schema = Schema::default();
-        for definition in &document.definitions {
+        for definition in document.definitions.iter() {
             let duplicate = match definition {
-                s::Definition::TypeDefinition(s::TypeDefinition::Object(o)) => {
-                    if o.name == "Mutation" {
+                ast::Definition::ObjectType(o) => {
+                    let type_name = o.name.as_str().to_string();
+                    if type_name == "Mutation" {
                         return err("do not declare 'Mutation', mutations are built in");
                     }
                     let mut fields: Vec<FieldDef> = Vec::new();
-                    for f in &o.fields {
-                        if !f.arguments.is_empty() {
-                            return err(format!("field '{}': arguments are not supported", f.name));
+                    for f in o.fields.iter().flat_map(|x| x.fields.iter()) {
+                        let name = f.name.as_str();
+                        if f.arguments.is_some() {
+                            return err(format!("field '{name}': arguments are not supported"));
                         }
-                        let def = field_def(&f.name, &f.field_type)?;
+                        let def = field_def(name, f.ty.as_ref())?;
                         // `id` is built into every object: it is the objective_db uuid.
                         if def.name == "id" {
                             if def.base != "ID" || def.list {
@@ -121,13 +157,18 @@ impl Schema {
                         }
                         fields.push(def);
                     }
-                    schema.enums.contains_key(&o.name)
-                        || schema.objects.insert(o.name.clone(), fields).is_some()
+                    schema.enums.contains_key(&type_name)
+                        || schema.objects.insert(type_name, fields).is_some()
                 }
-                s::Definition::TypeDefinition(s::TypeDefinition::Enum(e)) => {
-                    let values = e.values.iter().map(|v| v.name.clone()).collect();
-                    schema.objects.contains_key(&e.name)
-                        || schema.enums.insert(e.name.clone(), values).is_some()
+                ast::Definition::EnumType(e) => {
+                    let name = e.name.as_str().to_string();
+                    let values = e
+                        .values
+                        .iter()
+                        .flat_map(|x| x.values.iter())
+                        .map(|v| v.value.name.as_str().to_string())
+                        .collect();
+                    schema.objects.contains_key(&name) || schema.enums.insert(name, values).is_some()
                 }
                 _ => return err("only 'type' and 'enum' definitions are supported"),
             };
@@ -271,52 +312,72 @@ fn list_of(object: &DbObject, key: &str) -> Result<Vec<Dynamic>> {
 
 struct Selected<'q, 'a> {
     key: String,
-    field: &'q q::Field<'a, String>,
+    field: &'q ast::Field<'a>,
     sets: Vec<&'q SelectionSet<'a>>,
 }
 
 struct Request<'q, 'a> {
+    source: &'q str,
     schema: &'q Schema,
-    fragments: HashMap<&'q str, &'q q::FragmentDefinition<'a, String>>,
+    fragments: HashMap<&'q str, &'q ast::FragmentDefinition<'a>>,
     variables: HashMap<String, Dynamic>,
 }
 
 impl<'q, 'a> Request<'q, 'a> {
-    fn value(&self, value: &q::Value<'a, String>) -> Result<Dynamic> {
+    fn value(&self, value: &ast::Value<'a>) -> Result<Dynamic> {
+        use ast::Value as V;
         Ok(match value {
-            q::Value::Variable(name) => match self.variables.get(name) {
-                Some(v) => v.clone(),
-                None => return err(format!("undeclared variable ${name}")),
+            V::Variable(v) => match self.variables.get(v.name.as_str()) {
+                Some(value) => value.clone(),
+                None => return err(format!("undeclared variable ${}", v.name)),
             },
-            q::Value::Int(n) => match n.as_i64() {
-                Some(n) => Dynamic::Integer(n),
-                None => return err("integer out of range"),
+            V::Int(n) => match n.raw.parse() {
+                Ok(n) => Dynamic::Integer(n),
+                Err(_) => return err("integer out of range"),
             },
-            q::Value::Float(f) => Dynamic::Float(*f),
-            q::Value::String(v) | q::Value::Enum(v) => Dynamic::String(v.clone()),
-            q::Value::Boolean(b) => Dynamic::Boolean(*b),
-            q::Value::Null => Dynamic::Null,
-            q::Value::List(l) => Dynamic::List(l.iter().map(|v| self.value(v)).collect::<Result<_>>()?),
-            q::Value::Object(o) => {
+            V::Float(n) => match n.raw.parse() {
+                Ok(n) => Dynamic::Float(n),
+                Err(_) => return err("invalid float"),
+            },
+            V::String(v) if v.block => Dynamic::String(block_string(v.value)),
+            V::String(v) => Dynamic::String(v.value.to_string()),
+            V::Enum(v) => Dynamic::String(v.name.as_str().to_string()),
+            V::Boolean(b) => Dynamic::Boolean(b.value),
+            V::Null(_) => Dynamic::Null,
+            V::List(l) => Dynamic::List(l.values.iter().map(|v| self.value(v)).collect::<Result<_>>()?),
+            V::Object(o) => {
                 let mut map = Map::new();
-                for (k, v) in o {
-                    map.insert(k.clone(), self.value(v)?);
+                let mut seen = HashSet::new();
+                for f in o.fields.iter() {
+                    let name = f.name.as_str();
+                    if !seen.insert(name) {
+                        return err(format!("duplicate key '{name}'"));
+                    }
+                    map.insert(name.to_string(), self.argument(f.value.as_ref())?);
                 }
                 Dynamic::Map(map)
             }
+            V::Missing(_) => return err("missing value"),
         })
     }
 
+    fn argument(&self, value: Option<&ast::Value<'a>>) -> Result<Dynamic> {
+        match value {
+            Some(v) => self.value(v),
+            None => err("missing value"),
+        }
+    }
+
     /// Applies @skip and @include.
-    fn included(&self, directives: &[q::Directive<'a, String>]) -> Result<bool> {
+    fn included(&self, directives: &[ast::Directive<'a>]) -> Result<bool> {
         for d in directives {
             let wanted = match d.name.as_str() {
                 "include" => true,
                 "skip" => false,
                 other => return err(format!("unknown directive @{other}")),
             };
-            match d.arguments.as_slice() {
-                [(name, v)] if name == "if" => match self.value(v)? {
+            match arguments(&d.arguments) {
+                [a] if a.name.as_str() == "if" => match self.argument(a.value.as_ref())? {
                     Dynamic::Boolean(b) if b == wanted => {}
                     Dynamic::Boolean(_) => return Ok(false),
                     _ => return err("'if' must be a Boolean"),
@@ -343,54 +404,69 @@ impl<'q, 'a> Request<'q, 'a> {
         spreading: &mut Vec<&'q str>,
         out: &mut Vec<Selected<'q, 'a>>,
     ) -> Result<()> {
-        for selection in &set.items {
+        for selection in set.selections.iter() {
             match selection {
-                q::Selection::Field(field) => {
+                ast::Selection::Field(field) => {
                     if !self.included(&field.directives)? {
                         continue;
                     }
-                    let key = field.alias.clone().unwrap_or_else(|| field.name.clone());
+                    let key = field.alias.as_ref().unwrap_or(&field.name).as_str().to_string();
+                    let sub = field.selection_set.as_deref();
                     match out.iter_mut().find(|s| s.key == key) {
-                        Some(s) if s.field.name == field.name && s.field.arguments == field.arguments => {
-                            s.sets.push(&field.selection_set)
+                        Some(s)
+                            if s.field.name.as_str() == field.name.as_str()
+                                && self.arguments_text(s.field) == self.arguments_text(field) =>
+                        {
+                            s.sets.extend(sub)
                         }
                         Some(_) => return err(format!("conflicting fields for '{key}', use aliases")),
-                        None => out.push(Selected { key, field, sets: vec![&field.selection_set] }),
+                        None => out.push(Selected { key, field, sets: sub.into_iter().collect() }),
                     }
                 }
-                q::Selection::FragmentSpread(spread) => {
+                ast::Selection::FragmentSpread(spread) => {
                     if !self.included(&spread.directives)? {
                         continue;
                     }
-                    let name = spread.fragment_name.as_str();
-                    let Some(fragment) = self.fragments.get(name) else {
+                    let name = spread.name.value;
+                    let Some(fragment) = self.fragments.get(name).copied() else {
                         return err(format!("unknown fragment '{name}'"));
                     };
                     if spreading.contains(&name) {
                         return err(format!("fragment cycle at '{name}'"));
                     }
-                    let q::TypeCondition::On(on) = &fragment.type_condition;
+                    let on = fragment.type_condition.named_type.name.as_str();
                     if on != type_name {
                         return err(format!("fragment '{name}' is on {on}, not {type_name}"));
                     }
+                    let Some(inner) = fragment.selection_set.as_deref() else {
+                        return err(format!("fragment '{name}' is empty"));
+                    };
                     spreading.push(name);
-                    self.collect_into(type_name, &fragment.selection_set, spreading, out)?;
+                    self.collect_into(type_name, inner, spreading, out)?;
                     spreading.pop();
                 }
-                q::Selection::InlineFragment(inline) => {
+                ast::Selection::InlineFragment(inline) => {
                     if !self.included(&inline.directives)? {
                         continue;
                     }
-                    if let Some(q::TypeCondition::On(on)) = &inline.type_condition {
+                    if let Some(condition) = &inline.type_condition {
+                        let on = condition.named_type.name.as_str();
                         if on != type_name {
                             return err(format!("inline fragment on {on}, not {type_name}"));
                         }
                     }
-                    self.collect_into(type_name, &inline.selection_set, spreading, out)?;
+                    if let Some(inner) = inline.selection_set.as_deref() {
+                        self.collect_into(type_name, inner, spreading, out)?;
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn arguments_text(&self, field: &ast::Field<'a>) -> &'q str {
+        let source: &'q str = self.source;
+        field.arguments.as_ref().map_or("", |a| &source[a.span.start as usize..a.span.end as usize])
     }
 
     /// Validates a selection against the schema without touching the database.
@@ -400,14 +476,14 @@ impl<'q, 'a> Request<'q, 'a> {
         }
         for s in self.collect(type_name, sets)? {
             let name = s.field.name.as_str();
-            if !s.field.arguments.is_empty() {
+            if s.field.arguments.is_some() {
                 return err(format!("'{name}' takes no arguments"));
             }
             let base = match name {
                 "__typename" | "id" => None,
                 _ => Some(&self.schema.field(type_name, name)?.base),
             };
-            let has_selection = s.sets.iter().any(|x| !x.items.is_empty());
+            let has_selection = !s.sets.is_empty();
             match base.filter(|b| self.schema.is_object(b)) {
                 Some(base) if has_selection => self.check(base, &s.sets, depth + 1)?,
                 Some(_) => return err(format!("'{name}' needs a selection of subfields")),
@@ -421,24 +497,13 @@ impl<'q, 'a> Request<'q, 'a> {
     // ------------------------------------------------------------ read
 
     fn read(&self, object: &DbObject, type_name: &str, sets: &[&'q SelectionSet<'a>]) -> Result<Map> {
-        self.read_map(object, object.view()?, Some(object.uuid.clone()), type_name, sets)
-    }
-
-    fn read_map(
-        &self,
-        object: &DbObject,
-        mut stored: Map,
-        uuid: Option<String>,
-        type_name: &str,
-        sets: &[&'q SelectionSet<'a>],
-    ) -> Result<Map> {
+        let mut stored = object.view()?;
         let mut out = Map::new();
         for s in self.collect(type_name, sets)? {
             let value = match s.field.name.as_str() {
                 "__typename" => Dynamic::String(type_name.to_string()),
                 // The entry object's uuid is "entry".
-                // Inline maps have no file, so no id.
-                "id" => uuid.clone().map_or(Dynamic::Null, Dynamic::String),
+                "id" => Dynamic::String(object.uuid.clone()),
                 name => {
                     let def = self.schema.field(type_name, name)?;
                     match stored.get(name.to_string()) {
@@ -479,21 +544,16 @@ impl<'q, 'a> Request<'q, 'a> {
                 message: format!("stored '{}': {}", def.name, e.message),
             });
         }
-        let Dynamic::Map(mut map) = value else {
-            return err(format!("stored '{}' is not an object", def.name));
-        };
-        Ok(Dynamic::Map(match map.get("uuid".to_string()) {
-            // A reference to another file.
-            Dynamic::String(uuid) => self.read(&parent.select(uuid), &def.base, sets)?,
-            // objective_db keeps maps nested inside an inserted map in the same file.
-            _ => self.read_map(parent, map, None, &def.base, sets)?,
-        }))
+        match refs(value).pop() {
+            Some(uuid) => Ok(Dynamic::Map(self.read(&parent.select(uuid), &def.base, sets)?)),
+            None => err(format!("stored '{}' is not an object", def.name)),
+        }
     }
 
     // ------------------------------------------------------------ write
 
-    /// Creates a child object. objective_db only splits out the top level of a map,
-    /// so nested objects are inserted one level at a time.
+    /// Creates a child object. Nested objects are written one level at a time so that
+    /// each gets its own file.
     fn create(&self, parent: &DbObject, def: &FieldDef, mut value: Map, append: bool) -> Result<()> {
         let present = keys(&value)?;
         let mut shallow = Map::new();
@@ -573,9 +633,9 @@ impl<'q, 'a> Request<'q, 'a> {
             if found.object.uuid == id {
                 return Ok(found);
             }
-            let mut stored = found.object.view()?;
             for f in &self.schema.objects[&found.type_name] {
                 if self.schema.is_object(&f.base) {
+                    let mut stored = found.object.view()?;
                     for child in refs(stored.get(f.name.clone())) {
                         if seen.insert(child.clone()) {
                             stack.push(Location {
@@ -594,7 +654,7 @@ impl<'q, 'a> Request<'q, 'a> {
     // ------------------------------------------------------------ mutations
 
     /// Resolves and validates one mutation without writing anything.
-    fn prepare(&self, root: &DbObject, call: &q::Field<'a, String>) -> Result<Mutation> {
+    fn prepare(&self, root: &DbObject, call: &ast::Field<'a>) -> Result<Mutation> {
         let name = call.name.as_str();
         let allowed: &[&str] = match name {
             "set" | "push" => &["id", "field", "value"],
@@ -606,8 +666,9 @@ impl<'q, 'a> Request<'q, 'a> {
             _ => return err(format!("unknown mutation '{name}'")),
         };
         let mut args = HashMap::new();
-        for (key, v) in &call.arguments {
-            if !allowed.contains(&key.as_str()) || args.insert(key.as_str(), self.value(v)?).is_some() {
+        for a in arguments(&call.arguments) {
+            let key = a.name.value;
+            if !allowed.contains(&key) || args.insert(key, self.argument(a.value.as_ref())?).is_some() {
                 return err(format!("{name}: unexpected argument '{key}'"));
             }
         }
@@ -641,7 +702,11 @@ impl<'q, 'a> Request<'q, 'a> {
             None | Some(Dynamic::Null) => self.locate(root.clone(), &root.uuid)?,
             Some(_) => self.locate(root.clone(), &text("id")?)?,
         };
-        let def = self.schema.field(&type_name, &text("field")?)?.clone();
+        let field = text("field")?;
+        if field == "id" || field == "uuid" {
+            return err("'id' is the objective_db uuid and cannot be changed");
+        }
+        let def = self.schema.field(&type_name, &field)?.clone();
         if matches!(name, "push" | "insertAt" | "pop" | "move" | "swap") && !def.list {
             return err(format!("{name}: '{}' is not a list", def.name));
         }
@@ -743,40 +808,44 @@ impl ObjectiveDbEngine {
     /// Runs one query or mutation and returns the contents of `data`.
     pub fn execute(&self, source: &str, mut variables: Map) -> Result<Map> {
         let schema = Schema::parse(&self.schema)?;
-        let document = q::parse_query::<String>(source)
-            .map_err(|e| GraphQLError { message: format!("invalid query: {e}") })?;
+        let allocator = Allocator::default();
+        let document = parse(&allocator, source, "query")?;
 
-        let mut request = Request { schema: &schema, fragments: HashMap::new(), variables: HashMap::new() };
+        let mut request =
+            Request { source, schema: &schema, fragments: HashMap::new(), variables: HashMap::new() };
         let mut operations = Vec::new();
-        for definition in &document.definitions {
+        for definition in document.definitions.iter() {
             match definition {
-                q::Definition::Operation(op) => operations.push(op),
-                q::Definition::Fragment(f) => {
-                    if request.fragments.insert(f.name.as_str(), f).is_some() {
+                ast::Definition::Operation(op) => operations.push(op),
+                ast::Definition::Fragment(f) => {
+                    if request.fragments.insert(f.name.value, f).is_some() {
                         return err(format!("duplicate fragment '{}'", f.name));
                     }
                 }
+                _ => return err("a request can only contain operations and fragments"),
             }
         }
         let [operation] = operations.as_slice() else {
             return err("send exactly one operation per request");
         };
-        use q::OperationDefinition as O;
-        let (mutation, definitions, set) = match operation {
-            O::SelectionSet(set) => (false, &[][..], set),
-            O::Query(o) => (false, o.variable_definitions.as_slice(), &o.selection_set),
-            O::Mutation(o) => (true, o.variable_definitions.as_slice(), &o.selection_set),
-            O::Subscription(_) => return err("subscriptions are not supported"),
+        let mutation = match operation.operation_type {
+            ast::OperationType::Query => false,
+            ast::OperationType::Mutation => true,
+            ast::OperationType::Subscription => return err("subscriptions are not supported"),
         };
-        for d in definitions {
-            let mut value = variables.get(d.name.clone());
+        let Some(set) = operation.selection_set.as_deref() else {
+            return err("the operation is empty");
+        };
+        for d in operation.variable_definitions.iter().flat_map(|v| v.items.iter()) {
+            let name = d.variable.name.as_str();
+            let mut value = variables.get(name.to_string());
             if let (Dynamic::Null, Some(default)) = (&value, &d.default_value) {
-                value = request.value(default)?;
+                value = request.value(&default.value)?;
             }
-            if matches!(value, Dynamic::Null) && matches!(d.var_type, q::Type::NonNullType(_)) {
-                return err(format!("variable ${} is required", d.name));
+            if matches!(value, Dynamic::Null) && matches!(d.ty, Some(ast::Type::NonNull(_))) {
+                return err(format!("variable ${name} is required"));
             }
-            request.variables.insert(d.name.clone(), value);
+            request.variables.insert(name.to_string(), value);
         }
 
         let root = Entry { db_path: self.db_path.clone() }.select();
@@ -787,22 +856,22 @@ impl ObjectiveDbEngine {
 
         let calls = request.collect("Mutation", &[set])?;
         // Validate every call before the first write.
-        for call in calls.iter().filter(|c| c.field.name != "__typename") {
+        for call in calls.iter().filter(|c| c.field.name.as_str() != "__typename") {
             let m = request.prepare(&root, call.field)?;
-            if call.sets.iter().any(|s| !s.items.is_empty()) {
+            if !call.sets.is_empty() {
                 request.check(&m.type_name, &call.sets, 0)?;
             }
         }
         let mut data = Map::new();
         for call in calls {
-            if call.field.name == "__typename" {
+            if call.field.name.as_str() == "__typename" {
                 data.insert(call.key, Dynamic::String("Mutation".to_string()));
                 continue;
             }
             // Prepared again: an earlier call may have removed the target.
             let m = request.prepare(&root, call.field)?;
             request.apply(&m)?;
-            let result = if call.sets.iter().any(|s| !s.items.is_empty()) {
+            let result = if !call.sets.is_empty() {
                 Dynamic::Map(request.read(&m.object, &m.type_name, &call.sets)?)
             } else {
                 Dynamic::Boolean(true)
@@ -930,13 +999,19 @@ mod tests {
         room.insert("name".into(), Dynamic::String("Lab".into()));
         let mut hq = Map::new();
         hq.insert("location".into(), Dynamic::String("HQ".into()));
-        hq.insert("rooms".into(), Dynamic::List(vec![Dynamic::Map(room)])); // stays inline
+        hq.insert("rooms".into(), Dynamic::List(vec![Dynamic::Map(room)]));
         let entry = Entry { db_path: path.clone() }.select();
         entry.insert("hq".into(), Dynamic::Map(hq)).unwrap();
 
-        let mut data = run(&e, "{ hq { id location rooms { name } } }");
+        let mut data = run(&e, "{ hq { id location rooms { id name } } }");
         let Dynamic::Map(mut hq) = data.get("hq".into()) else { panic!() };
         assert_eq!(text(&mut hq, "location"), "HQ");
+        // objective_db assigns a uuid to every object, so `id` is always a uuid.
+        let room = text(&mut list(&mut hq, "rooms")[0], "id");
+        assert_eq!(files(&path), 3);
+        let mut again = run(&e, "{ hq { rooms { id } } }");
+        let Dynamic::Map(mut hq_again) = again.get("hq".into()) else { panic!() };
+        assert_eq!(text(&mut list(&mut hq_again, "rooms")[0], "id"), room);
         assert_eq!(text(&mut list(&mut hq, "rooms")[0], "name"), "Lab");
         let _ = std::fs::remove_dir_all(path);
     }
@@ -969,6 +1044,31 @@ mod tests {
 
         assert!(e.execute(r#"mutation { delete(id: "entry") }"#, Map::new()).is_err());
         assert!(e.execute(r#"mutation { delete(id: "missing") }"#, Map::new()).is_err());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn id_cannot_be_written() {
+        let (e, path) = engine("readonly");
+        for bad in [
+            r#"mutation { set(field: "id", value: "x") }"#,
+            r#"mutation { set(field: "hq", value: {id: "x", location: "a"}) }"#,
+            r#"mutation { set(field: "hq", value: {uuid: "x", location: "a"}) }"#,
+        ] {
+            assert!(e.execute(bad, Map::new()).is_err(), "{bad}");
+        }
+        assert_eq!(files(&path), 1);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn strings_are_decoded() {
+        let (e, path) = engine("strings");
+        run(&e, "mutation { set(field: \"company_name\", value: \"\"\"\n    one\n      two\n  \"\"\") }");
+        assert_eq!(text(&mut run(&e, "{ company_name }"), "company_name"), "one\n  two");
+        run(&e, r#"mutation { set(field: "company_name", value: "a \"b\"\n\u00e9") }"#);
+        assert_eq!(text(&mut run(&e, "{ company_name }"), "company_name"), "a \"b\"\n\u{e9}");
+        assert!(e.execute("{ company_name", Map::new()).is_err());
         let _ = std::fs::remove_dir_all(path);
     }
 }
