@@ -8,7 +8,7 @@ readme = "README.md"
 keywords = ["graphql", "database", "bson", "objective_db", "embedded"]
 categories = ["database"]
 exclude = ["/database"]
-# repository = "https://github.com/<you>/<repo>"
+repository = "https://github.com/LiveUser/objective_db_engine"
 
 [dependencies]
 easy_bson = "0.1.4"
